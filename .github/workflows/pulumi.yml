@@ -53,6 +53,10 @@ on:
         required: false
         default: 'a2b415984ed69668323572cc4df274992932c304'
         type: string
+      environment:
+        description: 'GitHub Environment to run the job in. Its protection rules (required reviewers, deployment branches) gate the run, and the OIDC `sub` becomes `repo:<owner>/<repo>:environment:<name>`, which cloud trust policies can pin'
+        required: false
+        type: string
     secrets:
       PULUMI_ACCESS_TOKEN:
         description: 'Pulumi Cloud access token (if using Pulumi Cloud backend)'
@@ -67,12 +71,39 @@ jobs:
   pulumi:
     name: 'pulumi ${{ inputs.cmd }}'
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
     permissions:
       id-token: write
       contents: read
       pull-requests: write
       actions: read
     steps:
+      # Inputs reach shell only via `env:`, never `${{ }}`-interpolated into a `run:` script
+      # (where shell syntax like `$(...)` in them would execute). They're also validated here,
+      # before any cloud credentials are issued.
+      - name: Validate inputs
+        env:
+          CMD: ${{ inputs.cmd }}
+          STACK: ${{ inputs.stack }}
+          PROJECT: ${{ inputs.project }}
+          WORK_DIR: ${{ inputs.working-directory }}
+          DEPS_DIR: ${{ inputs.deps-directory }}
+          DEPS_EXTRAS: ${{ inputs.deps-extras }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          case "$CMD" in
+            preview|up|refresh) ;;
+            *) fail "Invalid cmd (expected preview, up, or refresh)" ;;
+          esac
+          [[ "$STACK" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || fail "Invalid stack name"
+          [[ -z "$PROJECT" || "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "Invalid project"
+          for d in "$WORK_DIR" "$DEPS_DIR"; do
+            [[ -z "$d" || "$d" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Invalid working-directory / deps-directory"
+            [[ "/$d/" != */../* ]] || fail "working-directory / deps-directory must not contain '..'"
+          done
+          [[ -z "$DEPS_EXTRAS" || "$DEPS_EXTRAS" =~ ^[A-Za-z0-9_,-]+$ ]] || fail "Invalid deps-extras"
+          [[ "$PULUMI_FORK_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Invalid pulumi-sha (expected a 40-char commit SHA)"
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -162,15 +193,18 @@ jobs:
       - name: Run Pulumi ${{ inputs.cmd }}
         id: pulumi
         working-directory: ${{ inputs.working-directory }}
+        env:
+          CMD: ${{ inputs.cmd }}
+          STACK: ${{ inputs.stack }}
         run: |
           set -o pipefail
 
-          pulumi stack select ${{ inputs.stack }}
+          pulumi stack select "$STACK"
 
           # Remove profile if set (use env vars instead)
           pulumi config rm aws:profile 2>/dev/null || true
 
-          case "${{ inputs.cmd }}" in
+          case "$CMD" in
             preview)
               pulumi preview --patch --non-interactive 2>&1 | tee pulumi-output.txt
               ;;
@@ -181,7 +215,7 @@ jobs:
               pulumi refresh --yes --non-interactive 2>&1 | tee pulumi-output.txt
               ;;
             *)
-              echo "::error::Unknown command: ${{ inputs.cmd }}"
+              echo "::error::Unknown command: $CMD"
               exit 1
               ;;
           esac
@@ -190,18 +224,25 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.pulumi.outcome }}
+          CMD: ${{ inputs.cmd }}
+          PROJECT: ${{ inputs.project }}
+          COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+          REF_NAME: ${{ github.ref_name }}
         working-directory: ${{ inputs.working-directory }}
         run: |
           [ -f pulumi-output.txt ] || exit 0
 
-          STATUS="${{ steps.pulumi.outcome }}"
           if [ "$STATUS" = "success" ]; then
             ICON="✅"
           else
             ICON="❌"
           fi
 
-          PREFIX="${{ inputs.project && format('{0}: ', inputs.project) || '' }}"
+          PREFIX=""
+          if [ -n "$PROJECT" ]; then
+            PREFIX="$PROJECT: "
+          fi
 
           # Dynamic fence length: one longer than any backtick run in content (min 3)
           MAX=$(grep -oE '\`+' pulumi-output.txt | awk '{print length}' | sort -rn | head -1)
@@ -222,18 +263,18 @@ jobs:
 
           # Job summary
           {
-            echo "## ${ICON} ${PREFIX}pulumi ${{ inputs.cmd }}"
+            echo "## ${ICON} ${PREFIX}pulumi ${CMD}"
             output_body
           } >> $GITHUB_STEP_SUMMARY
 
           # PR comment (with commit link and workflow logs)
-          if [ "${{ inputs.comment-on-pr }}" != "true" ]; then
+          if [ "$COMMENT_ON_PR" != "true" ]; then
             exit 0
           fi
 
-          PR_NUMBER=$(gh pr list --head "${{ github.ref_name }}" --json number --jq '.[0].number')
+          PR_NUMBER=$(gh pr list --head "$REF_NAME" --json number --jq '.[0].number')
           if [ -z "$PR_NUMBER" ]; then
-            echo "No PR found for branch ${{ github.ref_name }}"
+            echo "No PR found for branch $REF_NAME"
             exit 0
           fi
 
@@ -248,7 +289,7 @@ jobs:
           COMMIT_LINK="${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
 
           {
-            echo "## ${ICON} ${PREFIX}pulumi ${{ inputs.cmd }} ([${SHORT_SHA}](${COMMIT_LINK}))"
+            echo "## ${ICON} ${PREFIX}pulumi ${CMD} ([${SHORT_SHA}](${COMMIT_LINK}))"
             output_body
             echo ""
             echo "[Workflow logs](${JOB_LINK})"

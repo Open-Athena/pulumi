@@ -55,6 +55,13 @@ jobs:
 | `aws-region` | No | `us-east-1` | AWS region |
 | `aws-role` | No | - | AWS role ARN (overrides `PULUMI_AWS_ROLE` var) |
 | `comment-on-pr` | No | `true` | Post output as PR comment |
+| `environment` | No | - | GitHub Environment for the job (see [Security](#security)) |
+
+## Security <a id="security"></a>
+
+Inputs are validated (`cmd` ∈ {`preview`, `up`, `refresh`}; stack / project / directory names restricted to `[A-Za-z0-9._/-]`, no `..`) before any cloud credentials are issued, and reach shell scripts only via `env:`, never `${{ }}` interpolation.
+
+Callers that can `pulumi up` privileged infrastructure should pass `environment:`, configure that GitHub Environment with required reviewers and a deployment-branch policy, and pin cloud trust to it, e.g. an AWS role trust condition `token.actions.githubusercontent.com:sub` = `repo:<owner>/<repo>:environment:<name>` (and the GCP equivalent, a `principal://…/subject/repo:<owner>/<repo>:environment:<name>` binding). A trust on `repo:<owner>/<repo>:*` lets any branch, or any `workflow_dispatch` by anyone with write access, assume the role.
 
 ## Required Variables
 
