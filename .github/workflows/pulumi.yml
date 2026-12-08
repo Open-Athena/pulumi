@@ -105,27 +105,84 @@ jobs:
           [[ "$PULUMI_FORK_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Invalid pulumi-sha (expected a 40-char commit SHA)"
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # GCP auth for Pulumi backend (gs://...) - only if vars are set
+      # GCP auth for Pulumi backend (gs://...) - only if vars are set. Workload Identity Federation,
+      # done inline (as `google-github-actions/auth` would) because only GitHub- and Open-Athena-owned
+      # actions are allowed: writes an `external_account` credentials file that exchanges this job's
+      # OIDC token for the service account's credentials.
       - name: Authenticate to Google Cloud
         if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+        env:
+          WIF_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]] \
+            || fail "Invalid GCP_WORKLOAD_IDENTITY_PROVIDER (expected projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>)"
+          [[ "$SERVICE_ACCOUNT" =~ ^[a-z0-9-]+@([a-z0-9-]+)\.iam\.gserviceaccount\.com$ ]] \
+            || fail "Invalid GCP_SERVICE_ACCOUNT (expected <name>@<project>.iam.gserviceaccount.com)"
+          project="${BASH_REMATCH[1]}"
+          creds="$RUNNER_TEMP/gcp-credentials.json"
+          (umask 077; jq -n \
+            --arg provider "$WIF_PROVIDER" \
+            --arg sa "$SERVICE_ACCOUNT" \
+            --arg url "$ACTIONS_ID_TOKEN_REQUEST_URL" \
+            --arg token "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            '{
+              type: "external_account",
+              audience: "//iam.googleapis.com/\($provider)",
+              subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+              token_url: "https://sts.googleapis.com/v1/token",
+              service_account_impersonation_url: "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/\($sa):generateAccessToken",
+              credential_source: {
+                url: "\($url)&audience=\("https://iam.googleapis.com/\($provider)" | @uri)",
+                headers: { Authorization: "Bearer \($token)" },
+                format: { type: "json", subject_token_field_name: "value" }
+              }
+            }' > "$creds")
+          {
+            echo "GOOGLE_APPLICATION_CREDENTIALS=$creds"
+            echo "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$creds"
+            for v in CLOUDSDK_CORE_PROJECT CLOUDSDK_PROJECT GCLOUD_PROJECT GCP_PROJECT GOOGLE_CLOUD_PROJECT; do
+              echo "$v=$project"
+            done
+          } >> "$GITHUB_ENV"
 
-      # AWS auth - use input, then var, then skip
+      # AWS auth - use input, then var, then skip. OIDC → `AssumeRoleWithWebIdentity`, done inline
+      # (as `aws-actions/configure-aws-credentials` would), for the same reason as above.
       - name: Configure AWS Credentials
         if: inputs.aws-role != '' || vars.PULUMI_AWS_ROLE != ''
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ inputs.aws-role || vars.PULUMI_AWS_ROLE }}
-          role-session-name: pulumi-github-actions
-          aws-region: ${{ inputs.aws-region }}
+        env:
+          ROLE_ARN: ${{ inputs.aws-role || vars.PULUMI_AWS_ROLE }}
+          AWS_REGION: ${{ inputs.aws-region }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]] || fail "Invalid AWS role ARN"
+          [[ "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || fail "Invalid aws-region"
+          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+          creds=$(aws sts assume-role-with-web-identity \
+            --role-arn "$ROLE_ARN" \
+            --role-session-name "pulumi-gha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --web-identity-token "$token" \
+            --duration-seconds 3600 \
+            --query Credentials --output json)
+          for k in AccessKeyId SecretAccessKey SessionToken; do
+            echo "::add-mask::$(jq -r ".$k" <<<"$creds")"
+          done
+          {
+            echo "AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")"
+            echo "AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")"
+            echo "AWS_REGION=$AWS_REGION"
+            echo "AWS_DEFAULT_REGION=$AWS_REGION"
+          } >> "$GITHUB_ENV"
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ inputs.python-version }}
 
@@ -157,14 +214,14 @@ jobs:
 
       - name: Cache Pulumi binary
         id: cache-pulumi
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.pulumi/bin/pulumi
           key: pulumi-${{ runner.os }}-${{ env.PULUMI_FORK_SHA }}
 
       - name: Setup Go (for building Pulumi)
         if: steps.cache-pulumi.outputs.cache-hit != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.24'
 

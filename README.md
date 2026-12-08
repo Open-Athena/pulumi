@@ -36,13 +36,15 @@ permissions:
 
 jobs:
   pulumi:
-    uses: Open-Athena/pulumi/.github/workflows/pulumi.yml@v1
+    uses: Open-Athena/pulumi/.github/workflows/pulumi.yml@<commit SHA> # v1
     with:
       cmd: ${{ inputs.cmd }}
       stack: ${{ inputs.stack }}
       working-directory: infra  # optional, defaults to repo root
     secrets: inherit
 ```
+
+Pin a commit SHA from the `v1` branch, not `@v1` itself: orgs that require SHA-pinned actions reject `@v1`, and a pin keeps a later push to `v1` from changing what runs with your cloud credentials.
 
 ## Inputs
 
@@ -60,6 +62,8 @@ jobs:
 ## Security <a id="security"></a>
 
 Inputs are validated (`cmd` ∈ {`preview`, `up`, `refresh`}; stack / project / directory names restricted to `[A-Za-z0-9._/-]`, no `..`) before any cloud credentials are issued, and reach shell scripts only via `env:`, never `${{ }}` interpolation.
+
+The workflow `uses:` only GitHub-owned actions, pinned to commit SHAs. GCP Workload Identity Federation and AWS `AssumeRoleWithWebIdentity` are done inline, not via `google-github-actions/auth` / `aws-actions/configure-aws-credentials`.
 
 Callers that can `pulumi up` privileged infrastructure should pass `environment:`, configure that GitHub Environment with required reviewers and a deployment-branch policy, and pin cloud trust to it, e.g. an AWS role trust condition `token.actions.githubusercontent.com:sub` = `repo:<owner>/<repo>:environment:<name>` (and the GCP equivalent, a `principal://…/subject/repo:<owner>/<repo>:environment:<name>` binding). A trust on `repo:<owner>/<repo>:*` lets any branch, or any `workflow_dispatch` by anyone with write access, assume the role.
 
