@@ -57,6 +57,10 @@ on:
         description: 'GitHub Environment to run the job in. Its protection rules (required reviewers, deployment branches) gate the run, and the OIDC `sub` becomes `repo:<owner>/<repo>:environment:<name>`, which cloud trust policies can pin'
         required: false
         type: string
+      allowed-actors:
+        description: 'Space-separated GitHub logins allowed to run the job. If set, both `github.actor` (who triggered the run) and `github.triggering_actor` (who started this attempt, e.g. a re-run) must be listed'
+        required: false
+        type: string
     secrets:
       PULUMI_ACCESS_TOKEN:
         description: 'Pulumi Cloud access token (if using Pulumi Cloud backend)'
@@ -81,8 +85,14 @@ jobs:
       # Inputs reach shell only via `env:`, never `${{ }}`-interpolated into a `run:` script
       # (where shell syntax like `$(...)` in them would execute). They're also validated here,
       # before any cloud credentials are issued.
+      # `allowed-actors` is checked here, in the job that gets credentials, rather than in an earlier
+      # job: a partial re-run ("Re-run failed jobs", "Re-run job") reuses earlier jobs' results, so a
+      # check in a `needs:` job would not see who started the re-run.
       - name: Validate inputs
         env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          ALLOWED_ACTORS: ${{ inputs.allowed-actors }}
           CMD: ${{ inputs.cmd }}
           STACK: ${{ inputs.stack }}
           PROJECT: ${{ inputs.project }}
@@ -91,6 +101,12 @@ jobs:
           DEPS_EXTRAS: ${{ inputs.deps-extras }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
+          if [[ -n "$ALLOWED_ACTORS" ]]; then
+            read -ra allowed <<< "$ALLOWED_ACTORS"
+            is_allowed() { local a; for a in "${allowed[@]}"; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
+            is_allowed "$ACTOR" || fail "$ACTOR is not in allowed-actors"
+            is_allowed "$TRIGGERING_ACTOR" || fail "$TRIGGERING_ACTOR is not in allowed-actors"
+          fi
           case "$CMD" in
             preview|up|refresh) ;;
             *) fail "Invalid cmd (expected preview, up, or refresh)" ;;
